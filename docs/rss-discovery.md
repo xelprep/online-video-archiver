@@ -62,6 +62,20 @@ yt-dlp re-extracts from `webpage_url` on its own only if the download itself
 fails. Net effect: **2 player calls per video → 1**. The most bot-sensitive
 traffic in the system is exactly halved.
 
+Single extraction, however, does not imply cheap extraction. With yt-dlp's
+`check_formats: True` (the default the app once shipped), every metadata pass
+downloads a fragment of **each candidate format** (`[info] Testing format …`)
+and HEADs **every thumbnail** (`[info] Testing thumbnail …`) — ~80 extra
+requests per video, paid identically by policy-skipped Shorts and videos that
+then failed. The app now ships `check_formats: False`: format URLs come from
+the same session minutes before they are used, and a dead URL is handled by
+the retry/egress-rotation machinery like any mid-video death. Measured: 47
+format probes + 47 thumbnail probes → 0+0, metadata extraction 15.4s → 3.5s,
+and the load-info replay download is unaffected. Watch-page type probes
+(Shorts/premiere detection) also no longer re-fetch on failure within one
+cycle: a failed probe is cached as "unknown" for 15 minutes instead of being
+retried at every policy gate.
+
 ## When the yt-dlp listing is still used (and why that's correct)
 
 The InnerTube tab listing path (`list_channel`) stays as a fallback for:

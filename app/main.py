@@ -38,7 +38,7 @@ from yt_dlp.utils import LazyList, PagedList  # extractor info dicts hold format
 # YoutubeDL(params) constructor does not. Same import path the CLI uses.
 from yt_dlp.networking.impersonate import ImpersonateTarget
 
-APP_VERSION = "1.15.2"
+APP_VERSION = "1.15.3"
 # Wall-clock time the process started; used to report uptime in the UI.
 START_TIME = time.time()
 DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
@@ -1708,7 +1708,17 @@ def ydl_opts(download=False, outtmpl=None):
         # above ~10MB — 10MB chunks keep each request under the throttle while
         # letting fragment retries recover mid-file deaths on the same egress.
         "http_chunk_size": 10_000_000,
-        "check_formats": True,
+        # check_formats OFF everywhere. When True, yt-dlp downloads a fragment
+        # of EVERY candidate format ("Testing format …") and HEADs every
+        # thumbnail ("Testing thumbnail …") during each extraction — ~80 extra
+        # requests per video, paid twice over (metadata pass AND the load-info
+        # replay re-HEADs thumbnails). That storm was the bulk of per-video
+        # traffic and the reason a policy-skipped short cost almost as much as
+        # a real download. In practice the format URLs come from the same
+        # session minutes before the download; a dead URL lands in the retry
+        # and egress-rotation machinery that already guards a mid-video death,
+        # which is a better price than 80 probes up front on every video.
+        "check_formats": False,
         # Remux (never re-encode) into MP4. -movflags +faststart moves the moov
         # atom to the front of the file so Apple TV can begin playback without
         # first downloading the whole file. No codec args => streams are copied.
@@ -2049,7 +2059,8 @@ def looks_like_short(info):
     return duration <= 180 and height > width
 
 
-_WATCH_TYPE_CACHE = {}  # video_id -> "short" | "upcoming_live" | "normal"
+_WATCH_TYPE_CACHE = {}  # video_id -> (type|None, fail_expiry_monotonic); see below
+_WATCH_FAIL_TTL = 900   # seconds a FAILED probe stays cached as "unknown"
 
 
 _WATCH_PAGE_MAX_BYTES = 8_000_000  # safety bound on one watch page body
@@ -2110,9 +2121,15 @@ def watch_type_probe(video_id):
     # at extraction. Do not reintroduce a cap below ~1MB.
     if not video_id:
         return None
-    t = _WATCH_TYPE_CACHE.get(video_id)
-    if t is not None:
-        return t
+    cached = _WATCH_TYPE_CACHE.get(video_id)
+    if cached is not None:
+        t, fail_expiry = cached
+        # Positive answers are permanent; failures stay "unknown" only for
+        # _WATCH_FAIL_TTL so ONE bad-fetch streak is not re-tried three times
+        # per video (window filter, pre-extraction gate, post-extraction
+        # backstop) on a 429-walled egress, but a later cycle probes afresh.
+        if t is not None or time.monotonic() < fail_expiry:
+            return t
     url = f"https://www.youtube.com/watch?v={video_id}"
     try:
         req = urllib.request.Request(url, headers={
@@ -2127,8 +2144,9 @@ def watch_type_probe(video_id):
                 t = _scan_watch_page(resp)
     except Exception as exc:
         log.debug("watch-type probe for %s failed: %s", video_id, exc)
+        _WATCH_TYPE_CACHE[video_id] = (None, time.monotonic() + _WATCH_FAIL_TTL)
         return None
-    _WATCH_TYPE_CACHE[video_id] = t
+    _WATCH_TYPE_CACHE[video_id] = (t, 0)
     return t
 
 

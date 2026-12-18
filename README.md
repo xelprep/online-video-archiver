@@ -296,4 +296,8 @@ streams still enter the window and download. Flaky-egress doctrine is encoded in
 the download options: no resume across proxies (GVS URLs are IP-bound; whole
 video restarts on rotation), 10 retries + 10 fragment retries with 2s retry
 sleep, 30s socket timeout, 4 concurrent fragments, 10MB http chunks, and
-0.5s sleep between extraction requests. Details in docs/rss-discovery.md.
+0.5s sleep between extraction requests. No up-front probing of format/thumbnail
+URLs (`check_formats` off): validating every candidate format cost ~80 extra
+requests per video even for policy-skipped Shorts; format URLs ride the same
+session and a dead one lands in the retry/rotation machinery instead. Details
+in docs/rss-discovery.md.
