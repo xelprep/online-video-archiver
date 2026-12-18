@@ -38,7 +38,7 @@ from yt_dlp.utils import LazyList, PagedList  # extractor info dicts hold format
 # YoutubeDL(params) constructor does not. Same import path the CLI uses.
 from yt_dlp.networking.impersonate import ImpersonateTarget
 
-APP_VERSION = "1.15.1"
+APP_VERSION = "1.15.2"
 # Wall-clock time the process started; used to report uptime in the UI.
 START_TIME = time.time()
 DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
@@ -2052,15 +2052,62 @@ def looks_like_short(info):
 _WATCH_TYPE_CACHE = {}  # video_id -> "short" | "upcoming_live" | "normal"
 
 
+_WATCH_PAGE_MAX_BYTES = 8_000_000  # safety bound on one watch page body
+_WATCH_PAGE_CHUNK = 262_144
+_SHORT_MARKERS = (
+    'href="https://www.youtube.com/shorts/',
+    'content="https://www.youtube.com/shorts/',
+    'href="http://www.youtube.com/shorts/',
+    'content="http://www.youtube.com/shorts/',
+)
+_OFFLINE_MARKER = '"LIVE_STREAM_OFFLINE"'
+
+
+def _scan_watch_page(resp, chunk=_WATCH_PAGE_CHUNK):
+    # Streaming classifier for a watch page body (see watch_type_probe): reads
+    # in chunks and returns at the first decisive marker. The carry-over window
+    # must be longer than the longest marker (39 bytes) so a marker straddling
+    # a chunk boundary is still found. Per-chunk utf-8 decoding with errors=
+    # "replace" is safe for this scan: markers are pure ASCII, and a multibyte
+    # character split on a chunk boundary only corrupts itself. A normal
+    # upload's page carries neither marker, so its body is read to the end
+    # (~1.5MB plain HTML GET — cheap, and far cheaper than one player call).
+    window = ""
+    scanned = 0
+    while scanned < _WATCH_PAGE_MAX_BYTES:
+        chunk_bytes = resp.read(chunk)
+        if not chunk_bytes:
+            break
+        scanned += len(chunk_bytes)
+        window = window + chunk_bytes.decode("utf-8", errors="replace")
+        if any(m in window for m in _SHORT_MARKERS):
+            return "short"
+        if _OFFLINE_MARKER in window:
+            return "upcoming_live"
+        window = window[-200:]
+    return "normal"
+
+
 def watch_type_probe(video_id):
     # One cheap direct GET classifies the entry type from the SAME canonicalization
     # probe that used to answer only Shorts: regular uploads answer with a watch
-    # URL, YouTube 302-redirects Shorts to /shorts/<id>, and a scheduled live
-    # event/premiere that has not started carries the offline-playability marker
-    # LIVE_STREAM_OFFLINE in the watch page (verified against a real scheduled
-    # event). A CURRENTLY-airing stream does NOT carry it — its media is
+    # URL, YouTube 302-redirects Shorts to /shorts/<id> (no longer reliable —
+    # desktop /watch pages for Shorts answer in place now, so the body markers
+    # below are the workhorse), and a scheduled live event/premiere that has not
+    # started carries the offline-playability marker LIVE_STREAM_OFFLINE in the
+    # watch page (verified against a real scheduled event AND a real scheduled
+    # premiere). A CURRENTLY-airing stream does NOT carry it — its media is
     # downloadable now, so ongoing streams stay on the download path. None =
     # unknown (fetch failed); any other result is cached per video id.
+    #
+    # The body scan is streaming with NO fixed read cap: on current watch pages
+    # the Shorts marker sits ~827KB into the HTML and the premiere marker ~842KB
+    # (measured 2026-12-18 against a real short and a real scheduled premiere;
+    # full pages run ~1.4-1.6MB). The previous read(800_000) cap missed BOTH
+    # markers, so shorts were probed as "normal", passed the window filter, and
+    # were only skipped AFTER a full format extraction; scheduled premieres
+    # likewise slipped the window filter, occupied a latest-N slot, and failed
+    # at extraction. Do not reintroduce a cap below ~1MB.
     if not video_id:
         return None
     t = _WATCH_TYPE_CACHE.get(video_id)
@@ -2077,13 +2124,7 @@ def watch_type_probe(video_id):
             if "/shorts/" in final:
                 t = "short"
             else:
-                body = resp.read(800_000).decode("utf-8", errors="replace")
-                if re.search(r'(?:href|content)="https?://www\.youtube\.com/shorts/', body):
-                    t = "short"
-                elif '"LIVE_STREAM_OFFLINE"' in body:
-                    t = "upcoming_live"
-                else:
-                    t = "normal"
+                t = _scan_watch_page(resp)
     except Exception as exc:
         log.debug("watch-type probe for %s failed: %s", video_id, exc)
         return None
@@ -2237,6 +2278,16 @@ def info_to_json_safe(info):
 def download_video(channel_url, video_id, info=None):
     video_url = f"https://www.youtube.com/watch?v={video_id}"
     if info is None:
+        # Shorts are policy-excluded, and a watch-page probe is one plain GET
+        # (usually already cached from the window filter). Confirm the skip
+        # BEFORE paying for the full extraction: enumerating every format is
+        # the most expensive, most bot-sensitive request in the pipeline, and
+        # a confirmed short never needs it. The post-extraction heuristic below
+        # stays as the backstop for when the probe could not answer (None).
+        if is_short_video(video_id) is True:
+            log.warning("Skipping %s: short video, excluded by policy "
+                        "(watch-page probe; no extraction attempted)", video_id)
+            return None
         info = get_full_info(video_url)
     if not info:
         raise RuntimeError(f"Could not extract metadata for {video_id}")
@@ -2400,15 +2451,20 @@ def is_age_restricted_error(exc):
 
 
 def is_upcoming_live_error(exc):
-    # Scheduled live stream / premiere: yt-dlp fails at extraction with a
-    # server-provided phrase, e.g. "This live event will begin in 14 hours."
-    # Match stable phrases (not bare "begin") so the sync lane can skip
-    # permanently-unstarted events instead of emailing them each cycle.
+    # Scheduled live stream / premiere: yt-dlp fails at extraction with the
+    # SERVER-provided playabilityStatus reason passed through verbatim, e.g.
+    # "This live event will begin in 14 hours." or "Premieres in 19 hours."
+    # (measured against a real scheduled premiere — "Premieres in" is
+    # YouTube's wording, not a yt-dlp literal, so grep of yt-dlp's source
+    # will not find it). Match stable phrases (not bare "begin"/"premiere")
+    # so the sync lane can skip permanently-unstarted events instead of
+    # emailing them each cycle.
     msg = str(exc).lower()
     return (
         "live event will begin" in msg
         or "will begin in" in msg
         or "will start in" in msg
+        or "premieres in" in msg
         or "hasn\'t started yet" in msg
         or "has not started yet" in msg
     )
@@ -2635,7 +2691,7 @@ def sync_channel(channel_url, latest_n):
                     # airs, its listing entry becomes an ordinary ended VOD and
                     # a later cycle archives it in full.
                     log.warning(
-                        "Skipping %s (%s): scheduled live event, has not started yet",
+                        "Skipping %s (%s): scheduled live event or premiere, has not started yet",
                         entry["id"], entry["title"],
                     )
                     break
